@@ -8,7 +8,7 @@ BUILT_SOURCES =
 
 DISTCHECK_CONFIGURE_FLAGS = --disable-setuid-install
 
-EXTRA_DIST = weston.ini.in
+EXTRA_DIST = weston.ini.in notes/rpi-frame-timing.md
 
 weston.ini : $(srcdir)/weston.ini.in
 	$(AM_V_GEN)$(SED) \
@@ -240,7 +240,7 @@ rpi_backend_la_LIBADD = $(COMPOSITOR_LIBS)	\
 	$(RPI_COMPOSITOR_LIBS)			\
 	$(RPI_BCM_HOST_LIBS)			\
 	libsession-helper.la			\
-	libshared.la
+	libshared.la -lrt
 rpi_backend_la_CFLAGS =				\
 	$(GCC_CFLAGS)				\
 	$(COMPOSITOR_CFLAGS)			\
@@ -248,6 +248,7 @@ rpi_backend_la_CFLAGS =				\
 	$(RPI_BCM_HOST_CFLAGS)
 rpi_backend_la_SOURCES =			\
 	src/compositor-rpi.c			\
+	src/rpi-frame-timing.h			\
 	src/rpi-renderer.c			\
 	src/rpi-renderer.h			\
 	src/rpi-bcm-stubs.h			\
@@ -764,6 +765,7 @@ TESTS = $(shared_tests) $(module_tests) $(weston_tests)
 
 shared_tests =					\
 	config-parser.test			\
+	rpi-frame-timing.test			\
 	vertex-clip.test
 
 module_tests =					\
@@ -832,6 +834,17 @@ libtest_runner_la_SOURCES =			\
 	tests/weston-test-runner.c		\
 	tests/weston-test-runner.h
 libtest_runner_la_CFLAGS = $(GCC_CFLAGS) $(COMPOSITOR_CFLAGS)
+
+# Deadline arithmetic is independent of display hardware and libraries.
+rpi_frame_timing_test_SOURCES = tests/rpi-frame-timing-test.c src/rpi-frame-timing.h
+
+if ENABLE_RPI_COMPOSITOR
+shared_tests += rpi-frame-pacing.test
+rpi_frame_pacing_test_SOURCES = tests/rpi-frame-pacing-test.c
+rpi_frame_pacing_test_CFLAGS = $(GCC_CFLAGS) $(COMPOSITOR_CFLAGS) $(RPI_COMPOSITOR_CFLAGS) $(RPI_BCM_HOST_CFLAGS) -ffunction-sections -fdata-sections
+rpi_frame_pacing_test_LDFLAGS = -Wl,--gc-sections
+rpi_frame_pacing_test_LDADD = $(COMPOSITOR_LIBS) -lrt -lm
+endif
 
 config_parser_test_SOURCES = tests/config-parser-test.c
 config_parser_test_LDADD = libshared.la libtest-runner.la $(COMPOSITOR_LIBS)

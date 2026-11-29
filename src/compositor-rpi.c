@@ -32,6 +32,7 @@
 #include <sys/types.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 
 #include <libudev.h>
 
@@ -43,6 +44,7 @@
 
 #include "compositor.h"
 #include "rpi-renderer.h"
+#include "rpi-frame-timing.h"
 #include "evdev.h"
 #include "launcher-util.h"
 #include "udev-seat.h"
@@ -70,6 +72,12 @@ struct rpi_output {
 
 	struct weston_mode mode;
 	struct rpi_flippipe flippipe;
+	struct wl_event_source *repaint_timer;
+	uint64_t completion_time;
+	uint64_t submit_time;
+	uint64_t repaint_time;
+	uint64_t frame_number;
+	int repaint_pending;
 
 	DISPMANX_DISPLAY_HANDLE_T display;
 };
@@ -92,6 +100,9 @@ struct rpi_compositor {
 	struct wl_listener session_listener;
 
 	int single_buffer;
+	int repaint_window;
+	int refresh;
+	int frame_timing;
 };
 
 static inline struct rpi_output *
@@ -112,14 +123,19 @@ to_rpi_compositor(struct weston_compositor *base)
 	return container_of(base, struct rpi_compositor, base);
 }
 
+/* Both the callback thread and the main loop use this clock. The callback
+ * timestamp approximates completion; DispmanX does not supply a vblank time.
+ */
 static uint64_t
 rpi_get_current_time(void)
 {
-	struct timeval tv;
+	struct timespec ts;
 
-	/* XXX: use CLOCK_MONOTONIC instead? */
-	gettimeofday(&tv, NULL);
-	return (uint64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) {
+		weston_log("Reading monotonic clock failed: %s\n", strerror(errno));
+		abort();
+	}
+	return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
 static void
@@ -130,10 +146,12 @@ rpi_flippipe_update_complete(DISPMANX_UPDATE_HANDLE_T update, void *data)
 	uint64_t time;
 	ssize_t ret;
 
-	/* manufacture flip completion timestamp */
+	/* Approximate completion in the same clock domain as the scheduler. */
 	time = rpi_get_current_time();
 
-	ret = write(flippipe->writefd, &time, sizeof time);
+	do {
+		ret = write(flippipe->writefd, &time, sizeof time);
+	} while (ret < 0 && errno == EINTR);
 	if (ret != sizeof time)
 		weston_log("ERROR: %s failed to write, ret %zd, errno %d\n",
 			   __func__, ret, errno);
@@ -171,10 +189,13 @@ rpi_flippipe_handler(int fd, uint32_t mask, void *data)
 		weston_log("ERROR: unexpected mask 0x%x in %s\n",
 			   mask, __func__);
 
-	ret = read(fd, &time, sizeof time);
+	do {
+		ret = read(fd, &time, sizeof time);
+	} while (ret < 0 && errno == EINTR);
 	if (ret != sizeof time) {
 		weston_log("ERROR: %s failed to read, ret %zd, errno %d\n",
 			   __func__, ret, errno);
+		return 1;
 	}
 
 	rpi_output_update_complete(output, time);
@@ -216,13 +237,32 @@ rpi_flippipe_release(struct rpi_flippipe *flippipe)
 	close(flippipe->writefd);
 }
 
-static void
-rpi_output_start_repaint_loop(struct weston_output *output)
+static int
+rpi_output_repaint_timer(void *data)
 {
-	uint64_t time;
+	struct rpi_output *output = data;
+	struct weston_compositor *compositor = &output->compositor->base;
 
-	time = rpi_get_current_time();
-	weston_output_finish_frame(output, time);
+	output->repaint_pending = 0;
+	/* Input normally gets dispatched after a repaint in the core. Dispatch
+	 * it before this delayed repaint as well, so the wait can collect input.
+	 * Dispatch may deactivate the session; finish_frame checks its state.
+	 */
+	wl_event_loop_dispatch(compositor->input_loop, 0);
+	weston_output_finish_frame(&output->base,
+				  output->completion_time / 1000000ULL);
+	return 1;
+}
+
+static void
+rpi_output_start_repaint_loop(struct weston_output *base)
+{
+	struct rpi_output *output = to_rpi_output(base);
+
+	/* No recent completion to predict from after idle or a VT switch. */
+	output->completion_time = 0;
+	output->repaint_time = rpi_get_current_time();
+	weston_output_finish_frame(base, output->repaint_time / 1000000ULL);
 }
 
 static int
@@ -232,7 +272,10 @@ rpi_output_repaint(struct weston_output *base, pixman_region32_t *damage)
 	struct rpi_compositor *compositor = output->compositor;
 	struct weston_plane *primary_plane = &compositor->base.primary_plane;
 	DISPMANX_UPDATE_HANDLE_T update;
+	uint64_t start, submitted;
+	int ret;
 
+	start = rpi_get_current_time();
 	DBG("frame update start\n");
 
 	/* Update priority higher than in rpi-renderer's
@@ -247,7 +290,20 @@ rpi_output_repaint(struct weston_output *base, pixman_region32_t *damage)
 				 &primary_plane->damage, damage);
 
 	/* schedule callback to rpi_output_update_complete() */
-	rpi_dispmanx_update_submit(update, output);
+	ret = rpi_dispmanx_update_submit(update, output);
+	submitted = rpi_get_current_time();
+	if (ret) {
+		weston_log("DispmanX update submission failed: %d\n", ret);
+		return -1;
+	}
+	output->submit_time = submitted;
+	output->frame_number++;
+	if (compositor->frame_timing)
+		weston_log("rpi-frame %" PRIu64 " submit: backend=%.3f ms, "
+			   "start-late=%.3f ms\n", output->frame_number,
+			   (submitted - start) / 1000000.0,
+			   start > output->repaint_time ?
+			   (start - output->repaint_time) / 1000000.0 : 0.0);
 	DBG("frame update submitted\n");
 	return 0;
 }
@@ -255,9 +311,40 @@ rpi_output_repaint(struct weston_output *base, pixman_region32_t *damage)
 static void
 rpi_output_update_complete(struct rpi_output *output, uint64_t time)
 {
+	struct rpi_compositor *compositor = output->compositor;
+	uint64_t now;
+	int delay;
+
 	DBG("frame update complete(%" PRIu64 ")\n", time);
+	/* Release completed resources now, even when the next repaint waits. */
 	rpi_renderer_finish_frame(&output->base);
-	weston_output_finish_frame(&output->base, time);
+	now = rpi_get_current_time();
+	if (compositor->frame_timing)
+		weston_log("rpi-frame %" PRIu64 " complete: interval=%.3f ms, "
+			   "submit-to-callback=%.3f ms, dispatch=%.3f ms\n",
+			   output->frame_number,
+			   output->completion_time ?
+			   (time - output->completion_time) / 1000000.0 : 0.0,
+			   time > output->submit_time ?
+			   (time - output->submit_time) / 1000000.0 : 0.0,
+			   (now - time) / 1000000.0);
+
+	output->completion_time = time;
+	/* Include diagnostic logging overhead in the remaining wait. */
+	now = rpi_get_current_time();
+	delay = rpi_frame_repaint_delay(time, now, compositor->refresh,
+					compositor->repaint_window);
+	output->repaint_time = now + (uint64_t)delay * 1000000ULL;
+	if (delay > 0 && output->base.repaint_needed &&
+	    compositor->base.state != WESTON_COMPOSITOR_SLEEPING &&
+	    compositor->base.state != WESTON_COMPOSITOR_OFFSCREEN) {
+		if (wl_event_source_timer_update(output->repaint_timer, delay) == 0) {
+			output->repaint_pending = 1;
+			return;
+		}
+		weston_log("Arming repaint timer failed; repainting immediately\n");
+	}
+	weston_output_finish_frame(&output->base, time / 1000000ULL);
 }
 
 static void
@@ -267,6 +354,7 @@ rpi_output_destroy(struct weston_output *base)
 
 	DBG("%s\n", __func__);
 
+	wl_event_source_remove(output->repaint_timer);
 	rpi_renderer_output_destroy(base);
 
 	/* rpi_renderer_output_destroy() will schedule a removal of
@@ -367,7 +455,7 @@ rpi_output_create(struct rpi_compositor *compositor, uint32_t transform)
 		WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED;
 	output->mode.width = modeinfo.width;
 	output->mode.height = modeinfo.height;
-	output->mode.refresh = 60000;
+	output->mode.refresh = compositor->refresh;
 	wl_list_init(&output->base.mode_list);
 	wl_list_insert(&output->base.mode_list, &output->mode.link);
 
@@ -387,12 +475,20 @@ rpi_output_create(struct rpi_compositor *compositor, uint32_t transform)
 	if (rpi_renderer_output_create(&output->base, output->display) < 0)
 		goto out_output;
 
+	output->repaint_timer = wl_event_loop_add_timer(
+		wl_display_get_event_loop(compositor->base.wl_display),
+		rpi_output_repaint_timer, output);
+	if (!output->repaint_timer) {
+		rpi_renderer_output_destroy(&output->base);
+		goto out_output;
+	}
+
 	wl_list_insert(compositor->base.output_list.prev, &output->base.link);
 
 	weston_log("Raspberry Pi HDMI output %dx%d px\n",
 		   output->mode.width, output->mode.height);
-	weston_log_continue(STAMP_SPACE "guessing %d Hz and 96 dpi\n",
-			    output->mode.refresh / 1000);
+	weston_log_continue(STAMP_SPACE "configured %.3f Hz and guessing 96 dpi\n",
+			    output->mode.refresh / 1000.0);
 	weston_log_continue(STAMP_SPACE "orientation: %s\n",
 			    transform2str(output->base.transform));
 
@@ -460,6 +556,13 @@ session_notify(struct wl_listener *listener, void *data)
 		wl_list_for_each(output,
 				 &compositor->base.output_list, link) {
 			output->repaint_needed = 0;
+			if (to_rpi_output(output)->repaint_pending) {
+				wl_event_source_timer_update(
+					to_rpi_output(output)->repaint_timer, 0);
+				to_rpi_output(output)->repaint_pending = 0;
+				output->repaint_scheduled = 0;
+			}
+			to_rpi_output(output)->completion_time = 0;
 		}
 	};
 }
@@ -482,6 +585,9 @@ struct rpi_parameters {
 	int tty;
 	struct rpi_renderer_parameters renderer;
 	uint32_t output_transform;
+	int repaint_window;
+	int refresh;
+	int frame_timing;
 };
 
 static struct weston_compositor *
@@ -523,6 +629,12 @@ rpi_compositor_create(struct wl_display *display, int *argc, char *argv[],
 
 	compositor->prev_state = WESTON_COMPOSITOR_ACTIVE;
 	compositor->single_buffer = param->renderer.single_buffer;
+	compositor->repaint_window = param->repaint_window;
+	compositor->refresh = param->refresh;
+	compositor->frame_timing = param->frame_timing;
+	weston_log("RPI repaint window: %d ms (0 disables pacing), timing: %s\n",
+		   compositor->repaint_window,
+		   compositor->frame_timing ? "enabled" : "disabled");
 
 	weston_log("Dispmanx planes are %s buffered.\n",
 		   compositor->single_buffer ? "single" : "double");
@@ -587,10 +699,14 @@ backend_init(struct wl_display *display, int *argc, char *argv[],
 		.renderer.single_buffer = 0,
 		.output_transform = WL_OUTPUT_TRANSFORM_NORMAL,
 		.renderer.opaque_regions = 0,
+		.refresh = 60000,
 	};
 
 	const struct weston_option rpi_options[] = {
 		{ WESTON_OPTION_INTEGER, "tty", 0, &param.tty },
+		{ WESTON_OPTION_INTEGER, "repaint-window", 0, &param.repaint_window },
+		{ WESTON_OPTION_INTEGER, "refresh", 0, &param.refresh },
+		{ WESTON_OPTION_BOOLEAN, "frame-timing", 0, &param.frame_timing },
 		{ WESTON_OPTION_BOOLEAN, "single-buffer", 0,
 		  &param.renderer.single_buffer },
 		{ WESTON_OPTION_STRING, "transform", 0, &transform },
@@ -599,6 +715,13 @@ backend_init(struct wl_display *display, int *argc, char *argv[],
 	};
 
 	parse_options(rpi_options, ARRAY_LENGTH(rpi_options), argc, argv);
+
+	if (!rpi_frame_timing_valid(param.refresh, param.repaint_window)) {
+		weston_log("Invalid RPI timing: refresh must be 1000..240000 mHz "
+			   "and repaint-window must be 0 or positive and shorter "
+			   "than one refresh period\n");
+		return NULL;
+	}
 
 	ret = str2transform(transform);
 	if (ret < 0)
